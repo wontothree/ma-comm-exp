@@ -17,14 +17,12 @@ uv pip install -r requirements.txt
 ## Run
 
 ```bash
-python script.py --mode infer --ckpt checkpoints/best_drone_policy.pt --infer_episodes 5
+python train.py --mode both --episodes 600
 ```
 
 ```bash
-python script2.py --mode both --episodes 600 --no_render
-python script2.py --mode both --episodes 1200
-```
-
-```bash
-python script3.py --mode train --episodes 600
+python main.py --mode train --episodes 600 --no_render
+python main.py --mode infer --ckpt checkpoints/best_drone_policy.pt
+python main.py --mode train --map_type four_rooms
+python main.py --mode infer --infer_map pillars
 ```

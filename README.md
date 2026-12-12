@@ -1,4 +1,6 @@
-# Learning Multi-Agent Communication and Cooperative Visual Exploration
+# Learning Multi-Agent Communication and Cooperative Exploration
+
+![](./core/checkpoints/best_gifs/four_rooms.gif) ![](./core/checkpoints/best_gifs/corridor_rooms.gif)
 
 ```bash
 uv --version
@@ -29,15 +31,19 @@ python main.py --mode train --map_type four_rooms
 python main.py --mode infer --infer_map pillars
 ```
 
+```bash
+python baseline.py
+```
+
 ## Project Structure
 
 ```md
 ma-comm-exp
 ├── core                                
 │   ├── config.py     
-│   ├── env.py   
+│   ├── env.py                # ***
 │   ├── infer.py   
-│   ├── main.py   
+│   ├── main.py               # architecture
 │   ├── models.py   
 │   ├── ppo.py   
 │   ├── train.py   

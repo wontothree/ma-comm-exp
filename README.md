@@ -1,6 +1,9 @@
 # Learning Multi-Agent Communication and Cooperative Exploration
 
-![](./core/checkpoints/best_gifs/four_rooms.gif) ![](./core/checkpoints/best_gifs/corridor_rooms.gif)
+![](./core/checkpoints/best_gifs/open.gif) 
+![](./core/checkpoints/best_gifs/pillars.gif) 
+![](./core/checkpoints/best_gifs/four_rooms.gif) 
+![](./core/checkpoints/best_gifs/corridor_rooms.gif)
 
 ```bash
 uv --version
@@ -33,6 +36,7 @@ python main.py --mode infer --infer_map pillars
 
 ```bash
 python baseline.py
+python compare.py
 ```
 
 ## Project Structure
@@ -40,6 +44,8 @@ python baseline.py
 ```md
 ma-comm-exp
 ├── core                                
+│   ├── baseline.py     
+│   ├── compare.py     
 │   ├── config.py     
 │   ├── env.py                # ***
 │   ├── infer.py   

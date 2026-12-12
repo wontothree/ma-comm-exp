@@ -536,7 +536,7 @@ class RealisticMultiDroneEnv:
                     if near_wall[nr, nc]:
                         step_cost += 0.6
                     if unknown_bin[nr, nc]:
-                        step_cost += 0.25  # prefer known free corridors first when available
+                        step_cost += 0.25
                     ng = g + step_cost
                     if ng < g_score.get((nr, nc), 1e9):
                         g_score[(nr, nc)] = ng
@@ -556,20 +556,25 @@ class RealisticMultiDroneEnv:
 
     def _pure_pursuit_from_cache(self, agent_idx, goal_xy):
         curr_p = self.est_positions[agent_idx]
-        if np.linalg.norm(goal_xy - curr_p) < 0.35:
+        dist_to_goal = np.linalg.norm(goal_xy - curr_p)
+        if dist_to_goal < 0.35:
             return 0.0, 0.0
 
         path = self.cached_paths[agent_idx]
-        while len(path) > 1 and np.linalg.norm(path[0] - curr_p) < 0.45:
+        while len(path) > 1 and np.linalg.norm(path[0] - curr_p) < 0.55:
             path.pop(0)
         if not path:
             return 0.0, 0.0
 
-        wp = path[min(2, len(path) - 1)]
+        lookahead_idx = min(len(path) - 1, max(1, int(1.2 / max(self.res, 1e-3))))
+        wp = path[lookahead_idx]
         vec = wp - curr_p
         alpha = wrap_angle(np.arctan2(vec[1], vec[0]) - self.headings[agent_idx])
-        w_cmd = np.clip(2.4 * alpha, -self.max_w, self.max_w)
-        v_cmd = np.clip(self.max_v * max(0.15, np.cos(alpha)), 0.0, self.max_v)
+
+        w_cmd = np.clip(2.0 * alpha, -self.max_w, self.max_w)
+        turn_slowdown = max(0.35, float(np.cos(0.5 * alpha)))
+        goal_slowdown = min(1.0, float(dist_to_goal / 1.0))
+        v_cmd = np.clip(self.max_v * turn_slowdown * goal_slowdown, 0.0, self.max_v)
         return float(v_cmd), float(w_cmd)
 
     def decode_hierarchical_goals(self, regions, points):
@@ -607,24 +612,26 @@ class RealisticMultiDroneEnv:
     def _try_move(self, i, goal_xy, use_connectivity_filter):
         """Move drone i one low-level step. Returns 'ok', 'collision' or 'disconnected'."""
         v_cmd, w_cmd = self._pure_pursuit_from_cache(i, goal_xy)
-        v = 0.65 * self.velocities[i, 0] + 0.35 * v_cmd
-        w = 0.65 * self.velocities[i, 1] + 0.35 * w_cmd
-        self.velocities[i] = [v, w]
+        v = 0.75 * self.velocities[i, 0] + 0.25 * v_cmd
+        w = 0.75 * self.velocities[i, 1] + 0.25 * w_cmd
 
         theta = wrap_angle(self.headings[i] + w * self.dt)
-        self.headings[i] = theta
         delta = np.array([v * np.cos(theta) * self.dt, v * np.sin(theta) * self.dt], dtype=np.float32)
         cand_p = self.positions[i] + delta
 
         if self._is_collision(cand_p) or self._drone_collision(i, cand_p):
-            self.velocities[i, 0] = 0.0
+            self.velocities[i] = [0.0, 0.5 * w_cmd]
+            self.headings[i] = wrap_angle(self.headings[i] + 0.5 * w_cmd * self.dt)
             return "collision"
 
         cand_adj = self._adj_after_move(i, cand_p)
         if use_connectivity_filter and compute_algebraic_connectivity(cand_adj) <= 1e-5:
-            self.velocities[i, 0] = 0.0
+            self.velocities[i] = [0.2 * v, 0.5 * w_cmd]
+            self.headings[i] = wrap_angle(self.headings[i] + 0.5 * w_cmd * self.dt)
             return "disconnected"
 
+        self.velocities[i] = [v, w]
+        self.headings[i] = theta
         self.positions[i] = cand_p
         self.phys_adj = cand_adj
         noise = self.rng.normal(0.0, self.odom_noise_std, size=2).astype(np.float32)
@@ -640,7 +647,14 @@ class RealisticMultiDroneEnv:
                     self.est_positions[i] -= corr
                     self.est_positions[j] += corr
 
-    def step_high_level(self, regions, points, active_comm_adj, use_connectivity_filter=True):
+    def step_high_level(
+        self,
+        regions,
+        points,
+        active_comm_adj,
+        use_connectivity_filter=True,
+        step_callback=None,
+    ):
         active_comm_adj = np.asarray(active_comm_adj, dtype=np.float32)
         self.merge_maps_by_comm(active_comm_adj * self.phys_adj)
 
@@ -709,6 +723,8 @@ class RealisticMultiDroneEnv:
                 "disconnected": disconnected,
                 "map_type": self.map_type,
             }
+            if step_callback is not None:
+                step_callback(self, info, done)
             if done:
                 break
 

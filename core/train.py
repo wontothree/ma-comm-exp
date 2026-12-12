@@ -13,7 +13,14 @@ from ppo import RolloutBuffer, bilevel_ppo_update, compute_gae
 from utils import obs_to_tensors, save_checkpoint
 
 
-def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=True, map_type="random", seed=None):
+def live_train_and_visualize(
+    total_episodes=600,
+    save_dir="checkpoints",
+    render=True,
+    map_type="random",
+    seed=None,
+    use_connectivity_filter=False,
+):
     os.makedirs(save_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -30,7 +37,7 @@ def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=
 
     viewer = None
     if render:
-        from viewer import DroneViewer  # imported lazily so --no_render needs no display
+        from viewer import DroneViewer
         viewer = DroneViewer(env, "Drone Swarm Multi-Episode PPO Training", with_curve=True)
 
     model_config = {
@@ -70,7 +77,7 @@ def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=
             rel_np = active_rel.squeeze(0).cpu().numpy()
 
             (next_sp, next_aux, next_mask), next_adj, reward, done, info = env.step_high_level(
-                reg_np, pts_np, rel_np, use_connectivity_filter=True
+                reg_np, pts_np, rel_np, use_connectivity_filter=use_connectivity_filter
             )
 
             ep_sp.append(sp_obs)
@@ -95,14 +102,15 @@ def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=
             if done:
                 break
 
-        # GAE per episode, then accumulate into the shared rollout buffer
         ep_ret, ep_adv = compute_gae(ep_rew, ep_val, ep_done, last_value=0.0)
         buffer.add_episode(ep_sp, ep_aux, ep_adj, ep_msk, ep_reg, ep_rpt, ep_logp, ep_ret, ep_adv)
 
         if len(buffer) >= ROLLOUT_TARGET_STEPS:
-            ent_coef = max(0.005, 0.03 * (1.0 - ep / total_episodes))
-            bilevel_ppo_update(policy, policy_params, graph_params, policy_opt, graph_opt, buffer, device,
-                               ent_coef=ent_coef)
+            ent_coef = max(0.008, 0.03 * (1.0 - ep / total_episodes))
+            bilevel_ppo_update(
+                policy, policy_params, graph_params, policy_opt, graph_opt, buffer, device,
+                ent_coef=ent_coef
+            )
             n_updates += 1
             buffer.clear()
 
@@ -111,15 +119,18 @@ def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=
         ma_cov = float(np.mean(cov_history[-10:]))
         ma_history.append(ma_cov)
 
-        # best model = best 10-episode moving average (not a single lucky episode)
         if ep >= 10 and ma_cov > best_ma_coverage:
             best_ma_coverage = ma_cov
-            save_checkpoint(os.path.join(save_dir, "best_drone_policy.pt"), policy, ep, best_ma_coverage,
-                            model_config, env_kwargs)
+            save_checkpoint(
+                os.path.join(save_dir, "best_drone_policy.pt"), policy, ep, best_ma_coverage,
+                model_config, env_kwargs
+            )
 
         if ep % 20 == 0:
-            print(f"Ep {ep:03d}/{total_episodes} | Cov: {current_cov:5.1f}% | 10-Ep Avg: {ma_cov:5.1f}% | "
-                  f"Best Avg: {best_ma_coverage:5.1f}% | Updates: {n_updates}")
+            print(
+                f"Ep {ep:03d}/{total_episodes} | Cov: {current_cov:5.1f}% | "
+                f"10-Ep Avg: {ma_cov:5.1f}% | Best Avg: {best_ma_coverage:5.1f}% | Updates: {n_updates}"
+            )
 
         if viewer is not None:
             viewer.update_curve(cov_history, ma_history)
@@ -130,8 +141,10 @@ def live_train_and_visualize(total_episodes=600, save_dir="checkpoints", render=
                 )
                 viewer.refresh()
 
-    save_checkpoint(os.path.join(save_dir, "final_drone_policy.pt"), policy, len(cov_history),
-                    ma_history[-1] if ma_history else 0.0, model_config, env_kwargs)
+    save_checkpoint(
+        os.path.join(save_dir, "final_drone_policy.pt"), policy, len(cov_history),
+        ma_history[-1] if ma_history else 0.0, model_config, env_kwargs
+    )
     print(f"Training complete. Best 10-Ep Avg Coverage: {best_ma_coverage:.1f}% -> '{save_dir}/best_drone_policy.pt'")
 
     if viewer is not None:

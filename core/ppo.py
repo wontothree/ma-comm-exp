@@ -79,16 +79,17 @@ def bilevel_ppo_update(policy, policy_params, graph_params, policy_opt, graph_op
         torch.tensor(adv_arr, dtype=torch.float32, device=device),
     ]
 
+    shuffled = np.random.permutation(T)
     split = max(4, (T * 3) // 4)
-    train_idx = np.arange(0, split)
-    val_idx = np.arange(split, T) if T - split >= 4 else train_idx
+    train_idx = shuffled[:split]
+    val_idx = shuffled[split:] if T - split >= 4 else train_idx
     mb_size = min(64, len(train_idx))
 
     # 1) Lower level: policy & value update (graph generator frozen)
     for p in graph_params:
         p.requires_grad_(False)
     for _ in range(4):
-        perm = np.random.permutation(train_idx)
+        perm = train_idx[np.random.permutation(len(train_idx))]
         for start in range(0, len(perm), mb_size):
             mb = perm[start:start + mb_size]
             loss_train = compute_ppo_loss(policy, tensors, mb, ent_coef=ent_coef)

@@ -1,12 +1,11 @@
-
 """Load a saved checkpoint, run deterministic episodes, and save the best episode as a GIF."""
 
 import os
 
-import torch
-import numpy as np
 import matplotlib.pyplot as plt
+import numpy as np
 from PIL import Image
+import torch
 
 from config import make_env
 from models import HierarchicalCommMSP
@@ -23,7 +22,7 @@ def capture_frame():
     return frame[:, :, :3].copy()
 
 
-def save_gif(frames, gif_path, duration=100):
+def write_gif(frames, gif_path, duration=100):
     """Save captured frames as an animated GIF."""
     if not frames:
         print("Warning: No frames captured. GIF was not saved.")
@@ -55,16 +54,15 @@ def run_inference(
     map_type=None,
     save_gif=True,
     gif_path="checkpoints/best_gifs/best.gif",
+    use_connectivity_filter=False,
+    target_coverage=0.99,
+    stop_on_timeout=False,
+    max_high_level_steps=None,
 ):
-
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(
             f"Checkpoint not found: {checkpoint_path}"
         )
-
-    # ==========================================
-    # 1. LOAD CHECKPOINT
-    # ==========================================
 
     device = torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -84,14 +82,16 @@ def run_inference(
     if map_type is not None:
         env_kwargs["map_type"] = map_type
 
+    if target_coverage is not None:
+        env_kwargs["target_coverage"] = target_coverage
+
     env = make_env(
         n_agents=cfg["n_agent"],
         **env_kwargs,
     )
 
-    # ==========================================
-    # 2. LOAD TRAINED POLICY
-    # ==========================================
+    if hasattr(env, "stop_on_timeout"):
+        env.stop_on_timeout = stop_on_timeout
 
     policy = HierarchicalCommMSP(
         cfg["map_channels"],
@@ -113,10 +113,6 @@ def run_inference(
         f"Saved Avg Cov {float(ckpt['coverage']):.1f}%)"
     )
 
-    # ==========================================
-    # 3. INITIALIZE VIEWER
-    # ==========================================
-
     viewer = DroneViewer(
         env,
         "Drone Swarm Deterministic Inference",
@@ -126,10 +122,6 @@ def run_inference(
 
     best_coverage = -1.0
     best_frames = []
-
-    # ==========================================
-    # 4. RUN DETERMINISTIC INFERENCE
-    # ==========================================
 
     for ep in range(1, num_episodes + 1):
 
@@ -141,8 +133,14 @@ def run_inference(
         viewer.start_episode(env)
 
         episode_frames = []
+        hl_step = 0
 
         while True:
+
+            if not viewer.is_open():
+                break
+
+            hl_step += 1
 
             sp_t, aux_t, adj_t, msk_t = obs_to_tensors(
                 sp_obs,
@@ -173,8 +171,14 @@ def run_inference(
                 regions.squeeze(0).cpu().numpy(),
                 points.squeeze(0).cpu().numpy(),
                 active_rel.squeeze(0).cpu().numpy(),
-                use_connectivity_filter=True,
+                use_connectivity_filter=use_connectivity_filter,
             )
+
+            if not stop_on_timeout and env.step_count >= env.max_steps:
+                done = info.get("success", False)
+
+            if max_high_level_steps is not None and hl_step >= max_high_level_steps:
+                done = True
 
             status = (
                 "Connected"
@@ -194,26 +198,29 @@ def run_inference(
                 f"{status}",
             )
 
-            # Capture the rendered viewer after every update.
-            if save_gif:
+            if save_gif and viewer.is_open():
                 episode_frames.append(capture_frame())
-
-            # ==================================
-            # EPISODE COMPLETED
-            # ==================================
 
             if done:
 
                 final_coverage = float(info["coverage"])
+                reason = (
+                    "SUCCESS (99%+)"
+                    if info.get("success", False)
+                    else "MAX_HL_STEPS"
+                    if max_high_level_steps is not None and hl_step >= max_high_level_steps
+                    else "TIMEOUT"
+                    if info.get("timeout", False)
+                    else "DONE"
+                )
 
                 print(
-                    f"Inference Ep {ep}: "
+                    f"Inference Ep {ep} [{reason}]: "
                     f"Coverage = {final_coverage * 100:.1f}%, "
                     f"Steps = {env.step_count}, "
                     f"Lambda_2 = {info['lambda_2']:.3f}"
                 )
 
-                # Keep only the best-performing episode.
                 if final_coverage > best_coverage:
 
                     best_coverage = final_coverage
@@ -226,16 +233,12 @@ def run_inference(
 
                 break
 
-    # ==========================================
-    # 5. SAVE BEST EPISODE GIF
-    # ==========================================
+        if not viewer.is_open():
+            break
 
     if save_gif and best_frames:
 
-        save_gif_fn = save_gif
-        save_gif_fn = globals()["save_gif"]
-
-        save_gif_fn(
+        write_gif(
             best_frames,
             gif_path,
             duration=100,
@@ -247,6 +250,11 @@ def run_inference(
         )
 
     plt.ioff()
-    plt.show()
+    if plt.get_fignums():
+        plt.show()
 
     return best_coverage
+
+
+if __name__ == "__main__":
+    run_inference()

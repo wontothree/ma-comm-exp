@@ -3,9 +3,9 @@ Multi-drone cooperative exploration environment (refactored).
 
 Conventions
 -----------
-* World positions are [row_axis, col_axis] in meters (pos[0] -> grid row, pos[1] -> grid col).
-* Agent-map cell values: -1 = unknown, 0 = free, 1 = wall.
-* Action is hierarchical: (region index in a grid_size x grid_size layout, point inside the region).
+- World positions are [row_axis, col_axis] in meters (pos[0] -> grid row, pos[1] -> grid col).
+- Agent-map cell values: -1 = unknown, 0 = free, 1 = wall.
+- Action is hierarchical: (region index in a grid_size x grid_size layout, point inside the region).
 
 Map types (map_type argument)
 -----------------------------
@@ -229,7 +229,7 @@ class RealisticMultiDroneEnv:
         max_steps=280,
         goal_interval=8,
         grid_size=6,
-        target_coverage=0.95,
+        target_coverage=0.99,
         # --- map options ---
         map_type="random",
         door_width=5,
@@ -239,9 +239,10 @@ class RealisticMultiDroneEnv:
         multi_hop=True,            # maps relay through connected components
         peer_correction=True,      # drift correction between linked drones
         replan_every=4,            # re-run A* every N low-level steps (0 = plan once)
-        astar_max_iters=900,
+        astar_max_iters=1400,
         goal_patch_radius=2,       # 2 -> 5x5 patch around the goal
         disconnect_penalty=5.0,
+        stop_on_timeout=True,
         seed=None,
     ):
         self.world_size = world_size
@@ -268,6 +269,7 @@ class RealisticMultiDroneEnv:
         self.astar_max_iters = astar_max_iters
         self.goal_patch_radius = goal_patch_radius
         self.disconnect_penalty = disconnect_penalty
+        self.stop_on_timeout = stop_on_timeout
 
         self.rng = np.random.default_rng(seed)
         self.map_pool = self._resolve_map_pool(map_type)
@@ -420,10 +422,8 @@ class RealisticMultiDroneEnv:
         sin_a = np.sin(angles)[:, :, None]
         dists = self.ray_dists[None, None, :]
 
-        # true cell hit by each ray sample
         tr = np.floor((self.positions[:, 0:1, None] + dists * cos_a) / self.res).astype(np.int32)
         tc = np.floor((self.positions[:, 1:2, None] + dists * sin_a) / self.res).astype(np.int32)
-        # where the drone *believes* that sample is (odometry-drifted)
         er = np.floor((self.est_positions[:, 0:1, None] + dists * cos_a) / self.res).astype(np.int32)
         ec = np.floor((self.est_positions[:, 1:2, None] + dists * sin_a) / self.res).astype(np.int32)
 
@@ -453,8 +453,7 @@ class RealisticMultiDroneEnv:
         return new_free, new_wall, overlap_inc
 
     def merge_maps_by_comm(self, comm_adj):
-        """Cell-wise max over a group (-1 < 0 < 1, so wall > free > unknown).
-        multi_hop=True shares maps across whole connected components; otherwise only direct neighbors."""
+        """Cell-wise max over a group (-1 < 0 < 1, so wall > free > unknown)."""
         if self.multi_hop:
             for comp in connected_components(comm_adj):
                 merged = self.agent_maps[comp].max(axis=0)
@@ -477,14 +476,14 @@ class RealisticMultiDroneEnv:
         return (free & adj_unknown).astype(np.float32)
 
     def _compute_region_mask(self, m):
-        """0 for regions that are >= 98% explored; if all are done, everything is allowed."""
+        """0 for regions with zero unknown cells; keeps any region with at least 1 unknown cell."""
         G = self.grid_size
         ch, cw = self.map_dim // G, self.map_dim // G
         valid = np.ones(G * G, dtype=np.float32)
         for gr in range(G):
             for gc in range(G):
                 patch = m[gr * ch:(gr + 1) * ch, gc * cw:(gc + 1) * cw]
-                if np.mean(patch == -1.0) < 0.02:
+                if not np.any(patch == -1.0):
                     valid[gr * G + gc] = 0.0
         if valid.sum() == 0:
             valid[:] = 1.0
@@ -499,7 +498,8 @@ class RealisticMultiDroneEnv:
         m = self.merged_maps[agent_idx]
         H = W = self.map_dim
 
-        wall_bin = (m > 0.6).astype(np.float32)  # unknown cells are treated as traversable
+        wall_bin = (m > 0.6).astype(np.float32)
+        unknown_bin = (m < -0.5)
         p = np.pad(wall_bin, 1)
         near_wall = (
             p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:] +
@@ -529,10 +529,15 @@ class RealisticMultiDroneEnv:
             if g > g_score.get(curr, 1e9):
                 continue
             cr, cc = curr
-            for dr, dc, cost in moves:
+            for dr, dc, move_cost in moves:
                 nr, nc = cr + dr, cc + dc
                 if 0 <= nr < H and 0 <= nc < W and wall_bin[nr, nc] == 0:
-                    ng = g + cost + (0.6 if near_wall[nr, nc] else 0.0)
+                    step_cost = move_cost
+                    if near_wall[nr, nc]:
+                        step_cost += 0.6
+                    if unknown_bin[nr, nc]:
+                        step_cost += 0.25  # prefer known free corridors first when available
+                    ng = g + step_cost
                     if ng < g_score.get((nr, nc), 1e9):
                         g_score[(nr, nc)] = ng
                         came_from[(nr, nc)] = curr
@@ -558,7 +563,7 @@ class RealisticMultiDroneEnv:
         while len(path) > 1 and np.linalg.norm(path[0] - curr_p) < 0.45:
             path.pop(0)
         if not path:
-            return 0.0, 0.0  # no feasible path: hold position instead of driving into a wall
+            return 0.0, 0.0
 
         wp = path[min(2, len(path) - 1)]
         vec = wp - curr_p
@@ -637,7 +642,6 @@ class RealisticMultiDroneEnv:
 
     def step_high_level(self, regions, points, active_comm_adj, use_connectivity_filter=True):
         active_comm_adj = np.asarray(active_comm_adj, dtype=np.float32)
-        # Only links that are both requested AND physically possible may carry map data.
         self.merge_maps_by_comm(active_comm_adj * self.phys_adj)
 
         goals = self.decode_hierarchical_goals(regions, points)
@@ -677,30 +681,31 @@ class RealisticMultiDroneEnv:
             coverage = float(np.sum(self.global_explored_map == 0.0) / self.true_free_total)
             moved = float(np.sum(np.linalg.norm(self.positions - old_positions, axis=1)))
 
+            late_scale = 1.5 if coverage >= 0.85 else 1.0
             step_reward = (
-                0.20 * new_free + 0.03 * new_wall + 0.04 * moved
+                0.20 * late_scale * new_free + 0.03 * new_wall + 0.04 * moved
                 - 0.005 * overlap_inc - 0.04 * collisions
                 - 0.06 * disconnected_attempts - 0.02
             )
 
             success = coverage >= self.target_coverage
             if success:
-                step_reward += 30.0 + 10.0 * (1.0 - self.step_count / self.max_steps)
+                step_reward += 30.0 + 10.0 * max(0.0, 1.0 - self.step_count / max(self.max_steps, 1))
 
             disconnected = lambda_2 <= 1e-5
-            if disconnected and not success:
+            if disconnected and not success and self.disconnect_penalty > 0:
                 step_reward -= self.disconnect_penalty
 
             timeout = self.step_count >= self.max_steps
             total_reward += step_reward
-            done = timeout or success or disconnected
+            done = success or (timeout and self.stop_on_timeout)
             info = {
                 "coverage": coverage,
                 "lambda_2": lambda_2,
                 "goals": goals.copy(),
                 "active_comm": valid_active.copy(),
                 "success": success,
-                "timeout": timeout and not success,   # truncation, not a true terminal state
+                "timeout": timeout and not success,
                 "disconnected": disconnected,
                 "map_type": self.map_type,
             }
@@ -708,7 +713,7 @@ class RealisticMultiDroneEnv:
                 break
 
         if not done and interval_new_free == 0:
-            total_reward -= 0.25  # stagnation penalty
+            total_reward -= 0.25
 
         return self._get_obs(), self.phys_adj.copy(), total_reward, done, info
 
@@ -757,24 +762,3 @@ class RealisticMultiDroneEnv:
             r, c = self._world_to_grid(p)
             canvas[r // downsample][c // downsample] = str(i % 10)
         return "\n".join("".join(row) for row in canvas)
-
-
-# --------------------------------------------------------------------------- #
-# Quick demo: preview every map type and run a short random-policy rollout
-# --------------------------------------------------------------------------- #
-if __name__ == "__main__":
-    for mt in BASE_MAP_TYPES:
-        env = RealisticMultiDroneEnv(map_type=mt, n_agents=4, seed=0)
-        obs, adj = env.reset()
-        print(f"\n=== {mt} | free cells: {env.true_free_total} | links: {int(adj.sum() // 2)} ===")
-        print(env.render_ascii())
-
-        _, _, mask = obs
-        for _ in range(5):
-            regions = [env.rng.choice(np.flatnonzero(mask[i])) for i in range(env.n_agents)]
-            points = env.rng.uniform(0.2, 0.8, size=(env.n_agents, 2))
-            obs, adj, reward, done, info = env.step_high_level(regions, points, np.ones_like(adj))
-            mask = obs[2]
-            if done:
-                break
-        print(f"after rollout -> coverage {info['coverage']:.2f}, reward {reward:.2f}, done {done}")
